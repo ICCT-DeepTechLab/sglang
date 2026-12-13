@@ -16,6 +16,7 @@ import msgspec
 import torch
 import torch.nn.functional as F
 
+from sglang.kernels.ops.attention import qsa_sparse_decode as qsa_splitkv_decode
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
@@ -253,6 +254,11 @@ def _no_fa4_sparse_decode() -> bool:
         return True
 
 
+def _use_splitkv_sparse_decode() -> bool:
+    # The split count follows the batch size, which batch-invariant mode forbids.
+    return _no_fa4_sparse_decode() and not is_batch_invariant_mode_enabled()
+
+
 @lru_cache(maxsize=1)
 def _resolve_flash_attn_varlen_func():
     from sglang.srt.utils import is_sm121
@@ -483,7 +489,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         self._mtp_shared_sparse_indices = None
         self._trtllm_workspace = None
         self._trtllm_counters = {}
-        self._flydsl_decode_workspace = None
+        self._fused_decode_workspace = None
         # FA3 page tables by row width; graphs keep raw pointers to them.
         self._fa3_page_tables: Dict[int, torch.Tensor] = {}
         self._graph_extend_lens = None
@@ -2293,9 +2299,10 @@ class QwenSparseAttnBackend(AttentionBackend):
         )
         return output.reshape(q.shape[0], -1)
 
-    def _forward_flydsl_fused_sparse(
+    def _forward_fused_sparse_decode(
         self,
-        flydsl_decode,
+        splits_policy,
+        decode,
         q: torch.Tensor,
         k_buffer: torch.Tensor,
         v_buffer: torch.Tensor,
@@ -2304,18 +2311,20 @@ class QwenSparseAttnBackend(AttentionBackend):
         metadata,
         topk_indices: torch.Tensor,
     ) -> torch.Tensor:
-        """gfx950 sparse decode straight from the pool: no gather, KV split across CTAs.
+        """Sparse decode straight from the pool: no gather, KV split across CTAs.
 
-        Each query row is its own length-one sequence, so speculative verify rows
-        need nothing extra.
+        ``decode`` is AITER's FlyDSL kernel (gfx950) or the Triton split-KV kernel
+        (SM80/SM86); ``splits_policy`` is its module, which owns
+        ``recommended_num_splits`` and ``workspace_partials``. Each query row is its
+        own length-one sequence, so speculative verify rows need nothing extra.
         """
         batch, topk = topk_indices.shape
         num_kv_heads = k_buffer.shape[1]
-        num_splits = flydsl_decode.recommended_num_splits(
+        num_splits = splits_policy.recommended_num_splits(
             batch, num_kv_heads, topk, q.device
         )
-        workspace = self._get_flydsl_decode_workspace(
-            flydsl_decode,
+        workspace = self._get_fused_decode_workspace(
+            splits_policy,
             batch * q.shape[1] * num_splits,
             q.shape[1],
             num_kv_heads,
@@ -2323,7 +2332,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             topk,
             q.device,
         )
-        output = flydsl_decode.flydsl_qsa_sparse_decode(
+        output = decode(
             q.contiguous(),
             k_buffer,
             v_buffer,
@@ -2341,26 +2350,26 @@ class QwenSparseAttnBackend(AttentionBackend):
         )
         return output.reshape(q.shape[0], -1)
 
-    def _get_flydsl_decode_workspace(
-        self, flydsl_decode, partials, num_q_heads, num_kv_heads, head_dim, topk, device
+    def _get_fused_decode_workspace(
+        self, splits_policy, partials, num_q_heads, num_kv_heads, head_dim, topk, device
     ):
         # Sized once for every captured batch: graphs keep raw pointers to it, so
         # it is never reallocated. A larger eager batch gets a per-call workspace.
-        if self._flydsl_decode_workspace is None:
+        if self._fused_decode_workspace is None:
             capacity = max(
                 partials,
-                flydsl_decode.workspace_partials(
+                splits_policy.workspace_partials(
                     self._cuda_graph_max_tokens, num_q_heads, num_kv_heads, topk, device
                 ),
             )
-            self._flydsl_decode_workspace = (
+            self._fused_decode_workspace = (
                 torch.empty(capacity, dtype=torch.float32, device=device),
                 torch.empty(capacity, dtype=torch.float32, device=device),
                 torch.empty(capacity * head_dim, dtype=torch.float32, device=device),
             )
-        if self._flydsl_decode_workspace[0].numel() < partials:
+        if self._fused_decode_workspace[0].numel() < partials:
             return None
-        return self._flydsl_decode_workspace
+        return self._fused_decode_workspace
 
     def forward_decode(
         self,
@@ -2428,8 +2437,24 @@ class QwenSparseAttnBackend(AttentionBackend):
             q, k_buffer, v_buffer
         ):
             logger.info_once("QSA sparse decode runs on FlyDSL fused decode")
-            return self._forward_flydsl_fused_sparse(
+            return self._forward_fused_sparse_decode(
                 flydsl_decode,
+                flydsl_decode.flydsl_qsa_sparse_decode,
+                q,
+                k_buffer,
+                v_buffer,
+                layer,
+                forward_batch,
+                metadata,
+                topk_indices,
+            )
+        if _use_splitkv_sparse_decode() and (
+            qsa_splitkv_decode.can_use_qsa_sparse_decode_splitkv(q, k_buffer, v_buffer)
+        ):
+            logger.info_once("QSA sparse decode runs on the Triton split-KV decode")
+            return self._forward_fused_sparse_decode(
+                qsa_splitkv_decode,
+                qsa_splitkv_decode.qsa_sparse_decode_splitkv,
                 q,
                 k_buffer,
                 v_buffer,

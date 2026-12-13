@@ -101,7 +101,7 @@ def test_backend_decode_matches_triton_fallback(monkeypatch):
     backend.qsa_profile = None
     backend._cuda_graph_max_tokens = 0
     backend._fa2_scratch = {}
-    backend._flydsl_decode_workspace = None
+    backend._fused_decode_workspace = None
     metadata = SimpleNamespace(
         is_cuda_graph=False, sequence_lengths=seq_lens, row_req_pool_indices=row_req
     )
@@ -119,7 +119,7 @@ def test_backend_decode_matches_triton_fallback(monkeypatch):
                 q, layer, forward_batch, indices
             )
     qsa_module._resolve_flydsl_sparse_decode.cache_clear()
-    assert backend._flydsl_decode_workspace is not None, "fused path did not run"
+    assert backend._fused_decode_workspace is not None, "fused path did not run"
     # Row 0 selects nothing; only the fused kernel defines that output (zeros).
     torch.testing.assert_close(
         outputs[True][1:].float(), outputs[False][1:].float(), atol=1e-2, rtol=1e-2
