@@ -93,6 +93,16 @@ register_kernel(
     )
 )
 
+# QSA sparse decode from the KV pool, split-KV; the SM80/SM86 path (gfx950 uses AITER FlyDSL).
+register_kernel(
+    KernelSpec(
+        op="attention.qsa_sparse_decode_splitkv",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.attention.qsa_sparse_decode:qsa_sparse_decode_splitkv",
+        capabilities=CUDA_ONLY,
+    )
+)
+
 register_kernel(
     KernelSpec(
         op="attention.kda_qwen38_qsa_sm121",
