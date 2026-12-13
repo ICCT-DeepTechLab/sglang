@@ -214,6 +214,22 @@ def _resolve_default_flash_attn_varlen_func():
 
 
 @lru_cache(maxsize=1)
+def _no_fa4_sparse_decode() -> bool:
+    # The FA4 CuTe varlen kernel needs SM90+; without FA2 installed, SM80/SM86
+    # take the portable Triton packed decode that ROCm uses.
+    if not torch.cuda.is_available() or torch.version.hip:
+        return False
+    if torch.cuda.get_device_capability() >= (9, 0):
+        return False
+    try:
+        import flash_attn  # noqa: F401
+
+        return False
+    except ImportError:
+        return True
+
+
+@lru_cache(maxsize=1)
 def _resolve_flash_attn_varlen_func():
     from sglang.srt.utils import is_sm121
 
@@ -2450,7 +2466,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             k_scales=None if kv_scales is None else kv_scales[0],
             v_scales=None if kv_scales is None else kv_scales[1],
         )
-        if is_hip():
+        if is_hip() or _no_fa4_sparse_decode():
             relative_indices = torch.arange(
                 topk, dtype=torch.int32, device=q.device
             ).expand(batch, -1)
