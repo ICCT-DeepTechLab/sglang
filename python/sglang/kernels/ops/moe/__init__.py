@@ -306,6 +306,14 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="moe.marlin_gemv_sm80_fused_moe",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.marlin_moe_gemv_sm80:fused_moe",
+        capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(8, 0))}),
+    )
+)
+register_kernel(
+    KernelSpec(
         op="moe.mask_topk_ids",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.moe.dsv4:mask_topk_ids",

@@ -2392,6 +2392,19 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 weight_block_size=self.weight_block_size,
                 scale_dtype=torch.bfloat16,
             )
+            # Per (k block, 64 columns) copies for the small-batch GEMV MoE path.
+            layer.w13_gemv_scale = None
+            layer.w2_gemv_scale = None
+            if self.weight_block_size[0] % 64 == 0:
+                from sglang.kernels.ops.moe.marlin_moe_gemv_sm80 import gemv_scales
+
+                layer.w13_gemv_scale = torch.nn.Parameter(
+                    gemv_scales(layer.w13_weight_scale), requires_grad=False
+                )
+                layer.w2_gemv_scale = torch.nn.Parameter(
+                    gemv_scales(layer.w2_weight_scale), requires_grad=False
+                )
+            torch.cuda.empty_cache()
             return
         if _use_aiter and self.is_fp4_expert:
             if get_moe_a2a_backend().is_megamoe() and self.dequant_fp4_to_fp8:
@@ -4002,6 +4015,8 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 w2_g_idx_sort_indices=None,
                 weight_bits=8,
                 quant_type_id=scalar_types.float8_e4m3fn.id,
+                w13_gemv_scales=layer.w13_gemv_scale,
+                w2_gemv_scales=layer.w2_gemv_scale,
             )
         else:
             raise NotImplementedError(

@@ -6,6 +6,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.activation.minimax_m3_swiglu import swiglu_oai_split
+from sglang.srt.environ import envs
 from sglang.srt.layers import zero_copy_context
 from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils import is_cuda
@@ -22,6 +23,7 @@ if _is_cuda:
         silu_and_mul,
         silu_and_mul_with_activation_rounding,
     )
+    from sglang.kernels.ops.moe import marlin_moe_gemv_sm80
     from sglang.kernels.ops.moe.moe_wna16_marlin import moe_wna16_marlin_gemm
 
 
@@ -289,6 +291,36 @@ def swiglu_limit_func(
     output.copy_(F.silu(gate) * up)
 
 
+def _fused_marlin_moe_gemv(
+    hidden_states: torch.Tensor,
+    *,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    w1_gemv_scale: torch.Tensor,
+    w2_gemv_scale: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    inplace: bool,
+    routed_scaling_factor: Optional[float],
+) -> torch.Tensor:
+    # Zero fill, two split-K GEMMs and a BF16 conversion, instead of workspace fill,
+    # alignment, two Marlin GEMMs, activation and top-k sum.
+    output = zero_copy_context.get_moe_output(hidden_states)
+    if output is None:
+        output = hidden_states if inplace else torch.empty_like(hidden_states)
+    return marlin_moe_gemv_sm80.fused_moe(
+        hidden_states,
+        w13=w1,
+        w13_scales=w1_gemv_scale,
+        w2=w2,
+        w2_scales=w2_gemv_scale,
+        topk_ids=topk_ids,
+        topk_weights=topk_weights,
+        out=output,
+        scale=1.0 if routed_scaling_factor is None else routed_scaling_factor,
+    )
+
+
 @register_custom_op(out_shape="hidden_states")
 def fused_marlin_moe(
     hidden_states: torch.Tensor,
@@ -324,6 +356,8 @@ def fused_marlin_moe(
     no_combine: bool = False,
     no_combine_keep_router_weight: bool = True,
     apply_router_weight_on_input: bool = False,
+    w1_gemv_scale: Optional[torch.Tensor] = None,
+    w2_gemv_scale: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """
     This function computes a Mixture of Experts (MoE) layer using two sets of
@@ -418,6 +452,45 @@ def fused_marlin_moe(
     N = w2.shape[1] * 16
     topk = topk_ids.shape[1]
     gemm1_n = 2 * N if is_gated else N
+
+    if (
+        w1_gemv_scale is not None
+        and w2_gemv_scale is not None
+        and M <= envs.SGLANG_OPT_MARLIN_MOE_GEMV_MAX_TOKENS.get()
+        and marlin_moe_gemv_sm80.supports(
+            w13=w1,
+            w13_scales=w1_gemv_scale,
+            w2=w2,
+            w2_scales=w2_gemv_scale,
+            routes=M * topk,
+        )
+        and is_gated
+        and activation == "silu"
+        and clamp_limit is None
+        and gemm1_alpha is None
+        and expert_map is None
+        and w1_bias is None
+        and w2_bias is None
+        and not no_combine
+        and not apply_router_weight_on_input
+        and hidden_states.dtype == torch.bfloat16
+        and hidden_states.is_contiguous()
+        and topk_ids.dtype == torch.int32
+        and topk_weights.dtype == torch.float32
+        and topk_ids.is_contiguous()
+        and topk_weights.is_contiguous()
+    ):
+        return _fused_marlin_moe_gemv(
+            hidden_states,
+            w1=w1,
+            w2=w2,
+            w1_gemv_scale=w1_gemv_scale,
+            w2_gemv_scale=w2_gemv_scale,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            inplace=inplace,
+            routed_scaling_factor=routed_scaling_factor,
+        )
 
     if M == 0:
         if no_combine:
