@@ -2151,6 +2151,14 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         logger.warning_once("Dequantized FP4 MoE expert weights to FP8.")
 
     def process_weights_after_loading_block_quant(self, layer: Module) -> None:
+        if self._uses_block_fp8_marlin():
+            from sglang.srt.layers.quantization.marlin_utils_fp8 import (
+                prepare_moe_block_fp8_layer_for_marlin,
+            )
+
+            block_n, block_k = self.weight_block_size
+            prepare_moe_block_fp8_layer_for_marlin(layer, block_n=block_n, block_k=block_k)
+            return
         if _use_aiter and self.is_fp4_expert:
             if get_moe_a2a_backend().is_megamoe() and self.dequant_fp4_to_fp8:
                 raise ValueError(
@@ -3237,6 +3245,22 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             )
             torch.cuda.empty_cache()
 
+    def _use_block_fp8_marlin_auto(self) -> bool:
+        # Triton's FP8 MoE needs fp8e4nv, which SM80/SM86 cannot compile.
+        return (
+            _is_cuda
+            and self.block_quant
+            and not self.is_fp4_expert
+            and not self.use_mxfp8
+            and get_device_capability()[0] is not None
+            and get_device_capability() < (8, 9)
+        )
+
+    def _uses_block_fp8_marlin(self) -> bool:
+        if not self.block_quant or self.is_fp4_expert or self.use_mxfp8 or not _is_cuda:
+            return False
+        return self._resolve_moe_runner_backend().is_marlin()
+
     def _resolve_moe_runner_backend(self) -> MoeRunnerBackend:
         moe_runner_backend = get_moe_runner_backend()
 
@@ -3259,6 +3283,8 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 and get_moe_a2a_backend().supports_aiter()
             ):
                 moe_runner_backend = MoeRunnerBackend.AITER
+            elif self._use_block_fp8_marlin_auto():
+                moe_runner_backend = MoeRunnerBackend.MARLIN
             else:
                 moe_runner_backend = MoeRunnerBackend.TRITON
 
@@ -3314,6 +3340,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             or moe_runner_backend.is_flashinfer_trtllm_routed()
             or moe_runner_backend.is_hpc_ops()
             or moe_runner_backend.is_flashinfer_megamoe()
+            or (moe_runner_backend.is_marlin() and self._uses_block_fp8_marlin())
         ):
             self.runner = MoeRunner(moe_runner_backend, moe_runner_config)
             self._owns_moe_runner = True
@@ -3631,6 +3658,19 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             quant_info = self._get_hpc_ops_quant_info(layer)
         elif self.runner.runner_backend.is_triton():
             quant_info = self.get_triton_quant_info(layer)
+        elif self.runner.runner_backend.is_marlin():
+            from sglang.srt.layers.moe.moe_runner.marlin import MarlinMoeQuantInfo
+
+            quant_info = MarlinMoeQuantInfo(
+                w13_qweight=layer.w13_weight,
+                w2_qweight=layer.w2_weight,
+                w13_scales=layer.w13_weight_scale_inv,
+                w2_scales=layer.w2_weight_scale_inv,
+                w13_g_idx_sort_indices=None,
+                w2_g_idx_sort_indices=None,
+                weight_bits=8,
+                is_fp8_weight=True,
+            )
         else:
             raise NotImplementedError(
                 "Unsupported runner backend: %s" % self.runner.runner_backend

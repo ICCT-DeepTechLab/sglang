@@ -288,3 +288,53 @@ def prepare_moe_mxfp8_layer_for_marlin(layer: torch.nn.Module) -> None:
     layer.w2_weight_scale = torch.nn.Parameter(w2_scale, requires_grad=False)
     del layer.w13_weight_scale_inv
     del layer.w2_weight_scale_inv
+
+
+def prepare_moe_block_fp8_layer_for_marlin(
+    layer: torch.nn.Module, block_n: int, block_k: int
+) -> None:
+    """Repack block-FP8 experts ([E, n, k] e4m3, fp32 [E, n/bn, k/bk] scale_inv)
+    for the Marlin W8A16 MoE kernel, which runs on SM80 without FP8 tensor cores.
+    """
+    from sglang.srt.layers.quantization.marlin_utils import marlin_permute_scales
+
+    w13 = layer.w13_weight.data
+    num_experts = w13.shape[0]
+    scale_dtype = torch.bfloat16
+    perm = torch.empty(0, dtype=torch.int32, device=w13.device)
+
+    def repack(weight: torch.Tensor) -> torch.Tensor:
+        _, size_n, size_k = weight.shape
+        out = torch.empty(
+            (num_experts, size_k // 16, size_n * 4), dtype=torch.int32, device=weight.device
+        )
+        for i, expert in enumerate(weight):
+            out[i] = gptq_marlin_repack(
+                b_q_weight=pack_fp8_to_int32(expert, size_k_first=False).T.contiguous(),
+                perm=perm,
+                size_k=size_k,
+                size_n=size_n,
+                num_bits=8,
+            )
+        return out
+
+    def group_scales(scales: torch.Tensor, size_n: int, size_k: int) -> torch.Tensor:
+        # Marlin takes one scale per (k-group, n); expand each block across its n rows.
+        if size_k % block_k or block_k not in (64, 128):
+            raise ValueError(f"block-FP8 Marlin needs k-block 64/128, got {block_k}")
+        out = []
+        for s in scales:
+            g = s.T.float().repeat_interleave(block_n, dim=1)[:, :size_n].to(scale_dtype)
+            g = marlin_permute_scales(s=g.contiguous(), size_k=size_k, size_n=size_n, group_size=block_k)
+            out.append(fp8_fused_exponent_bias_into_scales(g))
+        return torch.stack(out)
+
+    _, w13_n, hidden = w13.shape
+    w2_n, inter = layer.w2_weight.shape[1:]
+    w13_scale = group_scales(layer.w13_weight_scale_inv.data, w13_n, hidden)
+    w2_scale = group_scales(layer.w2_weight_scale_inv.data, w2_n, inter)
+    layer.w13_weight = torch.nn.Parameter(repack(w13), requires_grad=False)
+    layer.w2_weight = torch.nn.Parameter(repack(layer.w2_weight.data), requires_grad=False)
+    layer.w13_weight_scale_inv = torch.nn.Parameter(w13_scale, requires_grad=False)
+    layer.w2_weight_scale_inv = torch.nn.Parameter(w2_scale, requires_grad=False)
+    torch.cuda.empty_cache()

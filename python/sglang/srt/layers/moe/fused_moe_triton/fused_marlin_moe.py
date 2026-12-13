@@ -92,9 +92,13 @@ def get_scalar_type(
     has_zp: bool,
     scales: Optional[torch.Tensor] = None,
     global_scale: Optional[torch.Tensor] = None,
+    is_fp8_weight: bool = False,
 ):
     from sgl_kernel.scalar_type import scalar_types
 
+    if is_fp8_weight:
+        assert num_bits == 8 and not has_zp
+        return scalar_types.float8_e4m3fn
     if (
         not has_zp
         and num_bits == 4
@@ -176,6 +180,7 @@ def fused_marlin_moe(
     is_gated: bool = True,
     no_combine: bool = False,
     no_combine_keep_router_weight: bool = True,
+    is_fp8_weight: bool = False,
 ) -> torch.Tensor:
     """
     This function computes a Mixture of Experts (MoE) layer using two sets of
@@ -303,10 +308,10 @@ def fused_marlin_moe(
         )
 
     scalar_type1 = get_scalar_type(
-        num_bits, w1_zeros is not None, w1_scale, w1_global_scale
+        num_bits, w1_zeros is not None, w1_scale, w1_global_scale, is_fp8_weight
     )
     scalar_type2 = get_scalar_type(
-        num_bits, w2_zeros is not None, w2_scale, w2_global_scale
+        num_bits, w2_zeros is not None, w2_scale, w2_global_scale, is_fp8_weight
     )
 
     intermediate_cache2 = torch.empty(
