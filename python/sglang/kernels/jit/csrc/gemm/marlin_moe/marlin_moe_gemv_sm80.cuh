@@ -98,32 +98,32 @@ __global__ void __launch_bounds__(kWarps * 32) splitk_kernel(
 
   __shared__ int rows[kMaxRoutes];
   __shared__ float red[kWarps * kRows * kRedStride];
+  __shared__ int first_rows[kWarps][kRows];
 
-  // Every warp elects on its own from one pass over topk_ids, with no barrier before
-  // the weight loads. In the first pass lane l feeds B row l / 4 and owns C rows
-  // 2 (l % 4) and 2 (l % 4) + 1. Warp 0 lists all rows for later passes.
-  int num_rows = 0, earlier = 0, b_route = -1, c_route[2] = {-1, -1};
-#pragma unroll 2
-  for (int base = 0; base < num_routes; base += 32) {
+  // Every warp elects on its own, with no barrier before the weight loads. Leader
+  // check first, one vote over the earlier routes: the CTAs of an expert's first
+  // route compute every row routed to it, and the others exit before the row scan.
+  unsigned earlier = 0;
+  for (int base = 0; base < route; base += 32) {
     const int r = base + lane;
-    const bool match = r < num_routes && __ldg(topk_ids + r) == expert;
-    const unsigned mask = __ballot_sync(0xFFFFFFFFu, match);
-    const int matches = __popc(mask);
-    const int before_route = min(max(route - base, 0), 32);
-    earlier += __popc(before_route == 32 ? mask : mask & ((1u << before_route) - 1));
-    if (b_route < 0 && g >= num_rows && g < num_rows + matches) b_route = base + __fns(mask, 0, g - num_rows + 1);
-#pragma unroll
-    for (int j = 0; j < 2; ++j) {
-      const int slot = 2 * t + j;
-      if (c_route[j] < 0 && slot >= num_rows && slot < num_rows + matches)
-        c_route[j] = base + __fns(mask, 0, slot - num_rows + 1);
-    }
-    if (warp == 0 && match) rows[num_rows + __popc(mask & ((1u << lane) - 1))] = r;
-    num_rows += matches;
+    earlier |= __ballot_sync(0xFFFFFFFFu, r < route && __ldg(topk_ids + r) == expert);
   }
   if (earlier != 0) return;
-  // B slots past the expert's rows repeat its first row; their C rows are dropped.
-  if (b_route < 0) b_route = route;
+  // The expert's rows, starting with this route. Warp 0 lists all of them for passes
+  // past the first; every warp keeps its first kRows for the first pass.
+  int num_rows = 0;
+  for (int base = route & ~31; base < num_routes; base += 32) {
+    const int r = base + lane;
+    const bool match = r >= route && r < num_routes && __ldg(topk_ids + r) == expert;
+    const unsigned mask = __ballot_sync(0xFFFFFFFFu, match);
+    const int slot = num_rows + __popc(mask & ((1u << lane) - 1));
+    if (match && slot < kRows) first_rows[warp][slot] = r;
+    if (warp == 0 && match) rows[slot] = r;
+    num_rows += __popc(mask);
+  }
+  __syncwarp();
+  // Lane l feeds B row l / 4; slots past the expert's rows repeat its first row.
+  const int b_route = g < num_rows ? first_rows[warp][g] : route;
 
   const int k_first = split * kChunk + warp * kTilesPerWarp;
   const uint4* src = reinterpret_cast<const uint4*>(weight) + expert * kExpertVecs +
@@ -171,12 +171,7 @@ __global__ void __launch_bounds__(kWarps * 32) splitk_kernel(
   if (num_rows > kRows) __syncthreads();
 
   for (int m0 = 0; m0 < num_rows; m0 += kRows) {
-    if (m0 > 0) {
-      load_b(rows[m0 + g < num_rows ? m0 + g : m0]);
-#pragma unroll
-      for (int j = 0; j < 2; ++j)
-        c_route[j] = m0 + 2 * t + j < num_rows ? rows[m0 + 2 * t + j] : -1;
-    }
+    if (m0 > 0) load_b(rows[m0 + g < num_rows ? m0 + g : m0]);
     float c[4][4] = {};
 #pragma unroll
     for (int i = 0; i < kTilesPerWarp; ++i) {
