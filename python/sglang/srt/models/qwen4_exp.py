@@ -963,7 +963,9 @@ class Qwen4ExpNGramEmbedding(nn.Module):
 # Asked at the first gather, not at import: no CUDA init in importing processes.
 @functools.cache
 def _ple_fp8_bytes() -> bool:
-    return torch.version.cuda is not None and torch.cuda.get_device_capability() < (8, 9)
+    if torch.version.cuda is None:
+        return False
+    return torch.cuda.get_device_capability() < (8, 9)
 
 
 @triton.jit
