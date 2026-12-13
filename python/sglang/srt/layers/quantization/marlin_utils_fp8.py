@@ -306,7 +306,9 @@ def prepare_moe_block_fp8_layer_for_marlin(
     def repack(weight: torch.Tensor) -> torch.Tensor:
         _, size_n, size_k = weight.shape
         out = torch.empty(
-            (num_experts, size_k // 16, size_n * 4), dtype=torch.int32, device=weight.device
+            (num_experts, size_k // 16, size_n * 4),
+            dtype=torch.int32,
+            device=weight.device,
         )
         for i, expert in enumerate(weight):
             out[i] = gptq_marlin_repack(
@@ -324,8 +326,14 @@ def prepare_moe_block_fp8_layer_for_marlin(
             raise ValueError(f"block-FP8 Marlin needs k-block 64/128, got {block_k}")
         out = []
         for s in scales:
-            g = s.T.float().repeat_interleave(block_n, dim=1)[:, :size_n].to(scale_dtype)
-            g = marlin_permute_scales(s=g.contiguous(), size_k=size_k, size_n=size_n, group_size=block_k)
+            g = (
+                s.T.float()
+                .repeat_interleave(block_n, dim=1)[:, :size_n]
+                .to(scale_dtype)
+            )
+            g = marlin_permute_scales(
+                s=g.contiguous(), size_k=size_k, size_n=size_n, group_size=block_k
+            )
             out.append(fp8_fused_exponent_bias_into_scales(g))
         return torch.stack(out)
 
@@ -334,7 +342,21 @@ def prepare_moe_block_fp8_layer_for_marlin(
     w13_scale = group_scales(layer.w13_weight_scale_inv.data, w13_n, hidden)
     w2_scale = group_scales(layer.w2_weight_scale_inv.data, w2_n, inter)
     layer.w13_weight = torch.nn.Parameter(repack(w13), requires_grad=False)
-    layer.w2_weight = torch.nn.Parameter(repack(layer.w2_weight.data), requires_grad=False)
+    layer.w2_weight = torch.nn.Parameter(
+        repack(layer.w2_weight.data), requires_grad=False
+    )
     layer.w13_weight_scale_inv = torch.nn.Parameter(w13_scale, requires_grad=False)
     layer.w2_weight_scale_inv = torch.nn.Parameter(w2_scale, requires_grad=False)
+    # Per (k block, 64 columns) copies for the small-batch GEMV MoE path.
+    layer.w13_gemv_scale = None
+    layer.w2_gemv_scale = None
+    if block_n % 64 == 0:
+        from sglang.kernels.ops.moe.marlin_moe_gemv_sm80 import gemv_scales
+
+        layer.w13_gemv_scale = torch.nn.Parameter(
+            gemv_scales(w13_scale), requires_grad=False
+        )
+        layer.w2_gemv_scale = torch.nn.Parameter(
+            gemv_scales(w2_scale), requires_grad=False
+        )
     torch.cuda.empty_cache()

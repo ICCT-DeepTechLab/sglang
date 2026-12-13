@@ -2157,7 +2157,9 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             )
 
             block_n, block_k = self.weight_block_size
-            prepare_moe_block_fp8_layer_for_marlin(layer, block_n=block_n, block_k=block_k)
+            prepare_moe_block_fp8_layer_for_marlin(
+                layer, block_n=block_n, block_k=block_k
+            )
             return
         if _use_aiter and self.is_fp4_expert:
             if get_moe_a2a_backend().is_megamoe() and self.dequant_fp4_to_fp8:
@@ -3670,6 +3672,12 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 w2_g_idx_sort_indices=None,
                 weight_bits=8,
                 is_fp8_weight=True,
+                w13_gemv_scales=(
+                    layer.w13_gemv_scale if self._uses_block_fp8_marlin() else None
+                ),
+                w2_gemv_scales=(
+                    layer.w2_gemv_scale if self._uses_block_fp8_marlin() else None
+                ),
             )
         else:
             raise NotImplementedError(

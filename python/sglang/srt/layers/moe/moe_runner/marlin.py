@@ -84,6 +84,9 @@ class MarlinMoeQuantInfo(MoeQuantInfo):
     w2_bias: Optional[torch.Tensor] = None
     # FP8 E4M3 weights with float scales; 8-bit without this is GPTQ uint8b128.
     is_fp8_weight: bool = False
+    # Block-FP8 scales per (k block, 64 columns); enable the small-batch GEMV path.
+    w13_gemv_scales: Optional[torch.Tensor] = None
+    w2_gemv_scales: Optional[torch.Tensor] = None
 
 
 @register_fused_func("none", "marlin")
@@ -181,6 +184,8 @@ def fused_experts_none_to_marlin(
         no_combine=runner_config.no_combine,
         no_combine_keep_router_weight=runner_config.no_combine_keep_router_weight,
         is_fp8_weight=quant_info.is_fp8_weight,
+        w1_gemv_scale=quant_info.w13_gemv_scales,
+        w2_gemv_scale=quant_info.w2_gemv_scales,
     ).to(hidden_states.dtype)
 
     return StandardCombineInput(
