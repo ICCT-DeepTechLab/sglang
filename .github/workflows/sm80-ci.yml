@@ -1,0 +1,85 @@
+# CI for this fork's SM80 commits (see SM80.md). Upstream's own workflows are
+# disabled in this fork; this is the only one that runs. GitHub-hosted runners
+# have no SM80 GPU, so the kernel tests run by hand on an A100 before a release.
+name: sm80-ci
+
+on:
+  push:
+    branches: [qwen4-sm80]
+  pull_request:
+    branches: [qwen4-sm80]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sm80-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  UPSTREAM: https://github.com/sgl-project/sglang.git
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - name: Files changed on top of upstream
+        run: |
+          git fetch -q --filter=blob:none "$UPSTREAM" main
+          base=$(git merge-base HEAD FETCH_HEAD)
+          git diff --name-only --diff-filter=AM "$base" HEAD -- '*.py' > changed.txt
+          echo "base $base"; cat changed.txt
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: isort, ruff, codespell (upstream pre-commit versions)
+        run: |
+          pip install -q isort==7.0.0 ruff==0.15.1 codespell==2.4.1
+          [ -s changed.txt ] || exit 0
+          xargs -a changed.txt isort --check-only --diff
+          xargs -a changed.txt ruff check --select=F401,F821,F823,UP037
+          xargs -a changed.txt ruff format --check
+          xargs -a changed.txt codespell --config .codespellrc
+
+  cpu-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Free disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@v5
+      - name: Install sglang (no Rust extensions)
+        env:
+          UV_SYSTEM_PYTHON: '1'
+          SGLANG_BUILD_RUST_EXTS: none
+          SETUPTOOLS_SCM_PRETEND_VERSION: 0.0.0.dev0+sm80ci
+        run: |
+          uv pip install -e "python[dev]" --index-strategy unsafe-best-match --prerelease allow
+          uv pip install pytest-xdist
+      - name: Import the SM80 modules
+        run: |
+          python -c "import sglang.kernels.ops.moe.marlin_moe_gemv_sm80, sglang.kernels.ops.attention.qsa_sparse_decode, sglang.srt.layers.quantization.fp8, sglang.srt.layers.moe.fused_moe_triton.fused_marlin_moe, sglang.srt.layers.attention.qwen_sparse_attn_backend"
+      - name: Upstream CPU unit tests for the layers this fork changes
+        # Only files registered for CPU CI (register_cpu_ci, per-commit), as
+        # upstream selects them. The deselected tests also fail on unmodified
+        # upstream f157ba0e; drop them from the list when a rebase fixes them.
+        run: |
+          python .github/scripts/sm80_cpu_tests.py \
+            test/registered/unit/layers/quantization \
+            test/registered/unit/layers/moe \
+            test/registered/unit/layers/attention > cpu-tests.txt
+          echo "$(wc -l < cpu-tests.txt) test files"
+          python -m pytest -q -p no:cacheprovider -n auto $(cat cpu-tests.txt) \
+            --deselect test/registered/unit/layers/moe/test_topk_routing_inputs.py::TestTopKSymbolicShapes::test_static_bias_with_unbacked_routing_shape \
+            --deselect test/registered/unit/layers/attention/test_flashattention_graph_metadata.py::TestFlashAttentionDraftWidth::test_fa3_and_fa4_use_draft_query_width_contract \
+            --deselect test/registered/unit/layers/attention/test_flashattention_graph_metadata.py::TestDraftKVRingReads::test_graph_verify_reads_the_ring
