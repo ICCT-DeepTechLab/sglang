@@ -1,5 +1,6 @@
 """Inference-only Qwen4-Exp (text + VL) on the Qwen3.5 backbone."""
 
+import functools
 import math
 import os
 import re
@@ -958,6 +959,13 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         )
 
 
+# CUDA below SM89: Triton cannot compile fp8e4nv, so the gather decodes bytes.
+# Asked at the first gather, not at import: no CUDA init in importing processes.
+@functools.cache
+def _ple_fp8_bytes() -> bool:
+    return torch.version.cuda is not None and torch.cuda.get_device_capability() < (8, 9)
+
+
 @triton.jit
 def _gather_ple_embedding_from_pinned_kernel(
     weight_ptr,
@@ -968,6 +976,7 @@ def _gather_ple_embedding_from_pinned_kernel(
     tp_vocab_end,
     is_fp8: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    FP8_BYTES: tl.constexpr = False,
 ):
     row_id = tl.program_id(0)
     global_idx = tl.load(ids_ptr + row_id)
@@ -975,15 +984,36 @@ def _gather_ple_embedding_from_pinned_kernel(
     local_idx = tl.where(in_range, global_idx - tp_vocab_start, 0)
     offsets = tl.arange(0, BLOCK_D)
     mask = offsets < embedding_dim
-    if is_fp8:
-        weight_ptr = weight_ptr.to(tl.int64).to(tl.pointer_type(tl.float8e4nv))
+    if is_fp8 and FP8_BYTES:
+        # Triton on SM80/SM86 has no fp8e4nv: decode the e4m3fn bytes exactly.
+        # Normal: fp32 exponent e + 120, mantissa to the top bits; e == 0 is
+        # subnormal m * 2**-9; 0x7F/0xFF is NaN.
+        byte = tl.load(
+            weight_ptr.to(tl.int64).to(tl.pointer_type(tl.uint8))
+            + local_idx * embedding_dim
+            + offsets,
+            mask=mask,
+            other=0,
+        ).to(tl.int32)
+        e = (byte >> 3) & 0xF
+        m = byte & 0x7
+        mag = tl.where(
+            e == 0,
+            m.to(tl.float32) * 0.001953125,
+            (((e + 120) << 23) | (m << 20)).to(tl.float32, bitcast=True),
+        )
+        mag = tl.where((byte & 0x7F) == 0x7F, float("nan"), mag)
+        values = tl.where((byte & 0x80) != 0, -mag, mag).to(tl.bfloat16)
     else:
-        weight_ptr = weight_ptr.to(tl.int64).to(tl.pointer_type(tl.bfloat16))
-    values = tl.load(
-        weight_ptr + local_idx * embedding_dim + offsets,
-        mask=mask,
-        other=0.0,
-    ).to(tl.bfloat16)
+        if is_fp8:
+            weight_ptr = weight_ptr.to(tl.int64).to(tl.pointer_type(tl.float8e4nv))
+        else:
+            weight_ptr = weight_ptr.to(tl.int64).to(tl.pointer_type(tl.bfloat16))
+        values = tl.load(
+            weight_ptr + local_idx * embedding_dim + offsets,
+            mask=mask,
+            other=0.0,
+        ).to(tl.bfloat16)
     tl.store(
         output_ptr + row_id * embedding_dim + offsets,
         tl.where(in_range, values, 0.0),
@@ -1148,6 +1178,7 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
                 tp_vocab_end=vocab_end,
                 is_fp8=self.weight.dtype == torch.float8_e4m3fn,
                 BLOCK_D=self._block_d,
+                FP8_BYTES=_ple_fp8_bytes(),
             )
         return output
 

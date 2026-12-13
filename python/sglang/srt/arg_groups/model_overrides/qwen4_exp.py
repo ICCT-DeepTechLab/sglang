@@ -42,11 +42,9 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
     if cfg.ple_offload_embedding is None:
         import torch
 
-        # The offloaded PLE gather casts FP8 embeddings with fp8e4nv,
-        # which SM80/SM86 Triton cannot compile.
+        # SM80/SM86 decode the offloaded FP8 rows from bytes (engram_gather).
         overrides["ple_offload_embedding"] = (
             get_platform().is_cuda
-            and torch.cuda.get_device_capability() >= (8, 9)
             and model_config_of(server_args).dtype == torch.bfloat16
         )
 
