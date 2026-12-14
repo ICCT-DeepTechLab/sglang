@@ -1,9 +1,10 @@
 """Small-batch routed MoE on Marlin-repacked block-FP8 experts, without the alignment
 pass: split-K gate/up and SiLU-and-mul + down GEMMs that add fp32 partial sums into a
-zeroed workspace, then one BF16 conversion. Coverage: CUDA SM80+, BF16 activations,
-gated SiLU experts in E4M3 packed by prepare_moe_block_fp8_layer_for_marlin with
-block_n % 64 == 0, int32 top-k ids, fp32 top-k weights, at most 512 routes; sized for
-decode and speculative verify (a few tokens)."""
+zeroed workspace, then one BF16 conversion that zeroes it again. Coverage: CUDA SM80+,
+BF16 activations, gated SiLU experts in E4M3 packed by
+prepare_moe_block_fp8_layer_for_marlin with block_n % 64 == 0, int32 top-k ids, fp32
+top-k weights, at most 512 routes; sized for decode and speculative verify (a few
+tokens)."""
 
 from __future__ import annotations
 
@@ -62,6 +63,19 @@ def _convert_module():
     )
 
 
+# One zeroed fp32 buffer per (length, device), kept across calls: the convert launch
+# leaves it zeroed. A CUDA graph replays whole calls, so capture keeps the invariant.
+_workspaces: dict[tuple[int, torch.device], torch.Tensor] = {}
+
+
+def _workspace(length: int, device: torch.device) -> torch.Tensor:
+    workspace = _workspaces.get((length, device))
+    if workspace is None:
+        workspace = torch.zeros(length, dtype=torch.float32, device=device)
+        _workspaces[(length, device)] = workspace
+    return workspace
+
+
 def supports(
     *,
     w13: torch.Tensor,
@@ -100,9 +114,7 @@ def fused_moe(
     routes = tokens * top_k
     n13 = w13.shape[2] // 4
     inter = w2.shape[1] * _TILE_K
-    workspace = torch.zeros(
-        routes * n13 + tokens * hidden, dtype=torch.float32, device=x.device
-    )
+    workspace = _workspace(routes * n13 + tokens * hidden, x.device)
     gate_up = workspace[: routes * n13].view(routes, n13)
     down = workspace[routes * n13 :].view(tokens, hidden)
     ids = topk_ids.view(-1)
@@ -112,5 +124,5 @@ def fused_moe(
     _splitk_module(hidden, inter, inter // w2_scales.shape[1], True).run(
         gate_up, w2, w2_scales, ids, topk_weights.view(-1), down, top_k
     )
-    _convert_module().run(down, out, scale)
+    _convert_module().run(workspace, out, scale)
     return out

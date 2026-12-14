@@ -129,6 +129,26 @@ def test_matches_reference(experts, monkeypatch, tokens, duplicates, scale):
     assert (out.float() - marlin.float()).abs().max().item() < tol
 
 
+def test_repeated_calls_leave_the_workspace_zeroed(experts):
+    """The workspace is kept across calls: every call must return it zeroed, or
+    the next one adds to stale sums."""
+    layer, _ = experts
+    gen = torch.Generator().manual_seed(7)
+    x = torch.randn(3, _HIDDEN, generator=gen).bfloat16().cuda()
+    ids = torch.stack(
+        [torch.randperm(_EXPERTS, generator=gen)[:_TOP_K] for _ in range(3)]
+    ).int()
+    weights = torch.rand(3, _TOP_K, generator=gen).cuda()
+    with envs.SGLANG_OPT_MARLIN_MOE_GEMV_MAX_TOKENS.override(64):
+        first = _moe(layer, x, ids.cuda(), weights, gemv_scales=True)
+        second = _moe(layer, x, ids.cuda(), weights, gemv_scales=True)
+    # Atomic adds land in a different order on every run.
+    tol = 2e-2 * first.float().abs().max().item()
+    assert (first.float() - second.float()).abs().max().item() < tol
+    assert gemv._workspaces
+    assert not any(w.any().item() for w in gemv._workspaces.values())
+
+
 def test_gemv_scales_cover_each_block(experts):
     """The compact scales are the Marlin scales of each 64-column chunk; the Marlin
     scale permutation must keep every chunk inside one weight block."""

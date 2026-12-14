@@ -5,7 +5,8 @@
 // tile), without clusters or PDL. Split-K: one CTA per (route, 64-column tile, K
 // chunk), so every SM streams a similar share of the weights; the CTAs of an
 // expert's first route compute every row routed to it and the other routes' CTAs
-// exit. Partial sums go to a zeroed fp32 buffer with atomic adds.
+// exit. Partial sums go to a zeroed fp32 buffer with atomic adds; the convert launch
+// zeroes it again.
 
 #include <sgl_kernel/tensor.h>
 
@@ -294,35 +295,46 @@ void run_down(
       top_k);
 }
 
-// out = BF16(acc * scale), 4 elements per thread. A separate launch measured ~3us
-// cheaper than a last-CTA tail in the down kernel.
-__global__ void convert_kernel(const float4* __restrict__ acc, uint2* __restrict__ out, int n4, float scale) {
+// out = BF16(acc * scale) for the down sums at the end of the workspace, 4 elements per
+// thread, and the whole workspace back to zero for the next call's atomic adds: the
+// caller keeps it, which measured ~10us cheaper per call than a torch.zeros. A separate
+// launch measured ~3us cheaper than a last-CTA tail in the down kernel.
+__global__ void
+convert_kernel(float4* __restrict__ workspace, uint2* __restrict__ out, int n4, int first4, float scale) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n4) return;
-  const float4 v = acc[i];
-  __nv_bfloat162 lo = __floats2bfloat162_rn(v.x * scale, v.y * scale);
-  __nv_bfloat162 hi = __floats2bfloat162_rn(v.z * scale, v.w * scale);
-  out[i] = make_uint2(*reinterpret_cast<uint32_t*>(&lo), *reinterpret_cast<uint32_t*>(&hi));
+  if (i >= first4) {
+    const float4 v = workspace[i];
+    __nv_bfloat162 lo = __floats2bfloat162_rn(v.x * scale, v.y * scale);
+    __nv_bfloat162 hi = __floats2bfloat162_rn(v.z * scale, v.w * scale);
+    out[i - first4] = make_uint2(*reinterpret_cast<uint32_t*>(&lo), *reinterpret_cast<uint32_t*>(&hi));
+  }
+  workspace[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 }
 
-void run_convert(tvm::ffi::TensorView acc, tvm::ffi::TensorView out, double scale) {
+// workspace [gate_up sums | tokens * hidden down sums] fp32 -> out [tokens, hidden] BF16.
+void run_convert(tvm::ffi::TensorView workspace, tvm::ffi::TensorView out, double scale) {
   using namespace host;
   auto device = SymbolicDevice{};
   device.set_options<kDLCUDA>();
+  auto L = SymbolicSize{"workspace"};
   auto T = SymbolicSize{"tokens"};
   auto N = SymbolicSize{"hidden"};
-  TensorMatcher({T, N}).with_dtype<fp32_t>().with_device(device).verify(acc);
+  TensorMatcher({L}).with_dtype<fp32_t>().with_device(device).verify(workspace);
   TensorMatcher({T, N}).with_dtype<bf16_t>().with_device(device).verify(out);
   const int64_t n = T.unwrap() * N.unwrap();
-  RuntimeCheck(n % 4 == 0, "convert needs a multiple of 4 elements");
-  if (n == 0) return;
-  const int n4 = static_cast<int>(n / 4);
+  const int64_t len = L.unwrap();
+  RuntimeCheck(
+      n % 4 == 0 && len % 4 == 0 && len >= n, "convert needs multiples of 4 elements and len >= tokens * hidden");
+  if (len == 0) return;
+  const int n4 = static_cast<int>(len / 4);
   constexpr int kThreads = 256;
-  host::LaunchKernel((n4 + kThreads - 1) / kThreads, kThreads, acc.device())(
+  host::LaunchKernel((n4 + kThreads - 1) / kThreads, kThreads, workspace.device())(
       convert_kernel,
-      static_cast<const float4*>(acc.data_ptr()),
+      static_cast<float4*>(workspace.data_ptr()),
       static_cast<uint2*>(out.data_ptr()),
       n4,
+      static_cast<int>((len - n) / 4),
       static_cast<float>(scale));
 }
 
