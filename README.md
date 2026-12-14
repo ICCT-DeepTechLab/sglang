@@ -1,7 +1,9 @@
 > **This is a fork: Qwen4-35B-A3B-FP8 on A100 (SM80).** Branch `qwen4-sm80` is
-> upstream `main` plus six commits: block-FP8 MoE through Marlin, split-K MoE
-> for small batches, split-KV sparse-attention decode and PLE offload on SM80.
-> The result is 214 tok/s single-stream decode and 96.4% GSM8K on one A100 80GB.
+> upstream `main` plus eight commits: block-FP8 MoE through Marlin, split-K MoE
+> for small batches, split-KV sparse-attention decode, PLE offload and fused
+> HyperConnection combine on SM80. The result is 222 tok/s single-stream decode
+> (254 tok/s with a hot-token map for the draft head) and 96.4% GSM8K on one
+> A100 80GB.
 > See **[SM80.md](SM80.md)** for results, install and the commit list.
 > Upstream: [sgl-project/sglang](https://github.com/sgl-project/sglang).
 
