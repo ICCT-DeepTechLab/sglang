@@ -4,7 +4,8 @@
 > HyperConnection combine on SM80. The result is 222 tok/s single-stream decode
 > (254 tok/s with a hot-token map for the draft head) and 96.4% GSM8K on one
 > A100 80GB.
-> See **[SM80.md](SM80.md)** for results, install and the commit list.
+> See **[SM80.md](SM80.md)** for results, install and the commit list, and
+> **[SM80-CHANGES.md](SM80-CHANGES.md)** for each change in detail.
 > Upstream: [sgl-project/sglang](https://github.com/sgl-project/sglang).
 
 # SGLang: Fast inference for LLMs and multimodal models
