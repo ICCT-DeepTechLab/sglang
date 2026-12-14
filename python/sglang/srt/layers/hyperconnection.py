@@ -6,6 +6,10 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from sglang.kernels.ops.elementwise.hc_combine_logits import (
+    hc_combine_logits,
+    hc_combine_logits_supported,
+)
 from sglang.kernels.ops.elementwise.hc_triton import (
     hc_combine_norm,
     hc_combine_norm_supported,
@@ -221,6 +225,20 @@ class GatedResidual(nn.Module):
                 self._gate_stream = _hc_gate_stream(torch.cuda.current_device())
         else:
             self.block_inject_weight = None
+        # The persistent Triton mix also emits the inject logits, so the combine
+        # needs no GEMV of its own. Not with a 5-branch MTP site: the kernel's
+        # logits tile is sized for a power-of-two branch count.
+        self._inject_logits_ok = (
+            use_mix
+            and use_combine
+            and not _is_npu
+            and not _is_hip
+            and not self._jit_mix_ok
+            and self._gate_stream is None
+            and self.hc_count & (self.hc_count - 1) == 0
+            and self.hc_count <= 16
+            and self.hidden_size % 512 == 0
+        )
 
         def _mix_compute(
             hyper_input_normed: torch.Tensor,
@@ -398,6 +416,30 @@ class GatedResidual(nn.Module):
             mixed_input = hc_mix(hyper_input_normed, *self._mix_flydsl_weights).to(
                 self.params_dtype
             )
+        elif (
+            self._inject_logits_ok
+            and not torch.compiler.is_compiling()
+            and fused_hc_mix_supported(
+                hyper_input_normed,
+                self.input_mix_weight_down.weight,
+                self.input_mix_weight_up.weight,
+            )
+            and self.block_inject_weight.weight.dtype == hyper_input_normed.dtype
+            and self.block_inject_weight.weight.is_contiguous()
+        ):
+            mixed_input, logits = fused_hc_mix(
+                hyper_input_normed,
+                self.input_mix_weight_down.weight,
+                self.input_mix_weight_up.weight,
+                self.hc_count,
+                self.hidden_size,
+                inject=self.block_inject_weight.weight,
+            )
+            return mixed_input.to(self.params_dtype), (
+                hyper_input,
+                hyper_input_normed,
+                logits,
+            )
         elif fused_hc_mix_supported(
             hyper_input_normed,
             self.input_mix_weight_down.weight,
@@ -477,6 +519,22 @@ class GatedResidual(nn.Module):
                 h=hyper_input, y=block_output.contiguous(), g=partials
             )
             return out, (sumsq if next_norm is not None else None)
+        if self._inject_logits_ok and partials is not None:
+            # partials are the [M, HC] inject logits of the Triton mix.
+            if hc_combine_logits_supported(block_output, hyper_input, self.hidden_size):
+                with_norm = (
+                    next_norm is not None
+                    and next_norm.group_size == self.hidden_size
+                    and next_norm.weight.dtype == hyper_input.dtype
+                )
+                return hc_combine_logits(
+                    block_output,
+                    hyper_input,
+                    partials,
+                    next_norm.weight if with_norm else None,
+                    next_norm.variance_epsilon if with_norm else 0.0,
+                )
+            return self.combine(block_output, residuals), None
         if (
             partials is not None
             and next_norm is not None
@@ -533,6 +591,10 @@ class GatedResidual(nn.Module):
             return hc_apply_inject(
                 h=hyper_input, y=block_output.contiguous(), g=partials
             )[0]
+        if self._inject_logits_ok and partials is not None:
+            if hc_combine_logits_supported(block_output, hyper_input, self.hidden_size):
+                return hc_combine_logits(block_output, hyper_input, partials)[0]
+            partials = None
         if partials is not None:
             from sglang.kernels.ops.elementwise.hc_combine_decode import (
                 hc_combine_apply,

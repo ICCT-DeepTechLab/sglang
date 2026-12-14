@@ -61,6 +61,25 @@ def test_fused_hc_mix_matches_reference(dtype, num_tokens):
     torch.testing.assert_close(out.to(torch.float64), ref, **_TOLERANCES[dtype])
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("num_tokens", [1, 4, _FUSED_MIX_MAX_ROWS])
+def test_fused_hc_mix_also_returns_the_inject_logits(dtype, num_tokens):
+    """With the combine's inject weight, the same launch returns
+    normed @ inject^T next to an unchanged mix."""
+    x, w_down, w_up = _make_inputs(num_tokens, dtype)
+    inject = (
+        torch.randn(HC_COUNT, HC_COUNT * HIDDEN_SIZE, dtype=dtype, device="cuda") * 0.02
+    )
+    out, logits = fused_hc_mix(x, w_down, w_up, HC_COUNT, HIDDEN_SIZE, inject=inject)
+    assert logits.shape == (num_tokens, HC_COUNT) and logits.dtype == torch.float32
+    ref = _reference_mix(x, w_down, w_up, HC_COUNT, HIDDEN_SIZE)
+    torch.testing.assert_close(out.to(torch.float64), ref, **_TOLERANCES[dtype])
+    ref_logits = F.linear(x.to(torch.float64), inject.to(torch.float64))
+    torch.testing.assert_close(
+        logits.to(torch.float64), ref_logits, rtol=1e-4, atol=1e-4
+    )
+
+
 def test_fused_hc_mix_no_less_accurate_than_eager():
     """The fused kernel (fp32 accumulation throughout) must not be farther
     from the fp64 reference than the eager bf16 chain it replaces."""

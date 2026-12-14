@@ -36,6 +36,8 @@ def _hc_mix_persistent_kernel(
     t_raw_ptr,
     out_ptr,
     counters_ptr,
+    inject_ptr,
+    logits_ptr,
     K,
     LOWRANK,
     HS,
@@ -48,6 +50,7 @@ def _hc_mix_persistent_kernel(
     BLOCK_K: tl.constexpr,
     BLOCK_J: tl.constexpr,
     BLOCK_R: tl.constexpr,
+    INJECT: tl.constexpr,
 ):
     pid = tl.program_id(0)
     offs_m = tl.arange(0, ROWS)
@@ -58,6 +61,10 @@ def _hc_mix_persistent_kernel(
     for z0 in range(pid * 256, zero_span, num_ctas * 256):
         idx = z0 + offs_z
         tl.store(t_raw_ptr + idx, 0.0, mask=idx < zero_span)
+    if INJECT:
+        if pid == 0:
+            offs_l = tl.arange(0, 128)
+            tl.store(logits_ptr + offs_l, 0.0, mask=offs_l < ROWS * HC)
     _grid_barrier(counters_ptr + 0, num_ctas)
 
     offs_k = tl.arange(0, BLOCK_K)
@@ -88,6 +95,31 @@ def _hc_mix_persistent_kernel(
             sem="relaxed",
             scope="gpu",
         )
+    if INJECT:
+        # The combine's inject logits, x @ inject^T, as HC more columns of the down
+        # projection; taken from the last CTAs, which get the fewest down tiles.
+        offs_c = tl.arange(0, 16)
+        mask_c = offs_c < HC
+        for kc in range(num_ctas - 1 - pid, k_chunks, num_ctas):
+            k = kc * BLOCK_K + offs_k
+            xt = tl.load(
+                x_ptr + offs_m[:, None] * K + k[None, :],
+                mask=mask_m[:, None],
+                other=0.0,
+            )
+            w = tl.load(
+                inject_ptr + offs_c[:, None] * K + k[None, :],
+                mask=mask_c[:, None],
+                other=0.0,
+            )
+            acc = tl.dot(xt, tl.trans(w))
+            tl.atomic_add(
+                logits_ptr + offs_m[:, None] * HC + offs_c[None, :],
+                acc,
+                mask=mask_c[None, :],
+                sem="relaxed",
+                scope="gpu",
+            )
     _grid_barrier(counters_ptr + 1, num_ctas)
 
     offs_j = tl.arange(0, BLOCK_J)
@@ -191,7 +223,10 @@ def fused_hc_mix(
     w_up: torch.Tensor,
     hc: int,
     hs: int,
-) -> torch.Tensor:
+    inject: torch.Tensor | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """With ``inject`` [hc, hc * hs], also returns the fp32 [rows, hc] logits
+    hyper_input_normed @ inject^T that the combine gates on."""
     rows, k = hyper_input_normed.shape
     lowrank = w_down.shape[0]
     rows_pad = 16
@@ -199,8 +234,11 @@ def fused_hc_mix(
     num_ctas = current_arch().num_sms
     t_raw = torch.empty((rows_pad, lowrank), dtype=torch.float32, device=device)
     out = torch.empty((rows, hs), dtype=hyper_input_normed.dtype, device=device)
+    logits = None
+    if inject is not None:
+        logits = torch.empty((rows_pad, hc), dtype=torch.float32, device=device)
     if rows == 0:
-        return out
+        return out if inject is None else (out, logits[:0])
     _hc_mix_persistent_kernel[(num_ctas,)](
         hyper_input_normed,
         w_down,
@@ -208,6 +246,8 @@ def fused_hc_mix(
         t_raw,
         out,
         _get_counters(device),
+        w_down if inject is None else inject,
+        t_raw if inject is None else logits,
         k,
         lowrank,
         hs,
@@ -220,6 +260,7 @@ def fused_hc_mix(
         BLOCK_K=256,
         BLOCK_J=32,
         BLOCK_R=64,
+        INJECT=inject is not None,
         num_warps=8,
     )
-    return out
+    return out if inject is None else (out, logits[:rows])
